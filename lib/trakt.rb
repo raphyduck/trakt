@@ -33,12 +33,14 @@ module Trakt
     Trakt.new(*a)
   end
   class Trakt
-    attr_accessor :client_id, :client_secret, :account_id, :token
+    attr_accessor :client_id, :client_secret, :account_id, :token, :speaker, :interactive
     def initialize(args={})
       @client_id = args[:client_id]
       @client_secret = args[:client_secret]
       @account_id = args[:account_id]
       @token = args[:token]
+      @speaker = args[:speaker]
+      @interactive = args.fetch(:interactive, true)
     end
     def access_token
       account.access_token

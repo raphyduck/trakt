@@ -1,8 +1,13 @@
 module Trakt
   module Connection
+    REFRESH_RETRY_INTERVAL = 60
+    DEVICE_POLL_MAX_INTERVAL = 60
+    DEVICE_DEFINITIVE_ERRORS = [404, 409, 410, 418].freeze
+
     def initialize(trakt)
       @trakt = trakt
       @ainit = false
+      @last_refresh_attempt = nil
       @headers = {
         'Content-Type' => 'application/json',
         'trakt-api-version' => '2',
@@ -11,87 +16,122 @@ module Trakt
     end
 
     def get_access_token
-begin
-  token = @trakt&.token
-  if token.is_a?(Hash) && token['created_at'] && token['expires_in']
-    expires_in  = token['expires_in'].to_i
-    created_at  = token['created_at'].to_i
-    expires_at  = Time.at(created_at + expires_in)
-    # Marge = min(5 min, 10% d'expiration), bornée pour rester >= 0 et < expires_in-60
-    m1 = 300
-    m2 = (expires_in * 0.1).to_i
-    margin = [m1, m2].min
-    margin = [margin, [expires_in - 60, 0].max].min
-    valid_until = expires_at - margin
-    if Time.now < valid_until
-      puts("Existing token created on #{Time.at(created_at)}, should be refreshed on #{valid_until}", 0) rescue nil
-      return token
-    end
-  end
-rescue => e
-  $stderr.puts("ERROR in Trakt::Connection.get_access_token early validity check" + @new_line)
-  $stderr.puts(e.to_s)
-  $stderr.puts(e.backtrace[0..2].join(@new_line))
-end
-      if @trakt.token && Time.now < Time.at(@trakt.token['created_at'].to_i + @trakt.token['expires_in'].to_i) - (7 * 24 * 60 * 60)
+      token = @trakt&.token
+      if token_usable?(token)
         unless @ainit
-          puts("Existing token created on #{Time.at(@trakt.token['created_at'].to_i)}, should be refreshed on #{Time.at(@trakt.token['created_at'].to_i + @trakt.token['expires_in'].to_i) - (7 * 24 * 60 * 60)}", 0)
+          speak("Existing token created on #{Time.at(token['created_at'].to_i)}, valid until #{token_valid_until(token)}")
           @ainit = true
         end
-        return @trakt.token
+        return token
       end
-      token_array = nil
-      data = { client_id: @trakt.client_id }
-      if @trakt.token.nil? || @trakt.token['refresh_token'].nil? || Time.now >= Time.at(@trakt.token['created_at'].to_i + @trakt.token['expires_in'].to_i)
-        puts "No valid token found, needs to fetch a new one"
-        r = JSON.load(Request.post('/oauth/device/code', { :body => TraktUtils.recursive_typify_keys(data, 0) }).body)
-        device_code = r['device_code']
-        user_code = r['user_code']
-        expires_in = r['expires_in']
-        interval = r['interval']
-        puts "Please visit #{r['verification_url']} and authorize your app. Your user code is #{user_code} . Your code expires in #{expires_in.to_i / 60.0} minutes."
-        data[:code] = device_code
-        end_time = Time.now + expires_in.to_i
-        print 'Waiting...'
-        while Time.now < end_time
-          sleep(interval)
-          success, token_array = request_token('/oauth/device/token', data)
-          break if success < 0 || token_array
-          print '.'
+
+      if refresh_token_present?(token)
+        refreshed, status = refresh_access_token(token)
+        return refreshed if refreshed
+        # Transient failure (network, 429, 5xx, throttled): keep the current
+        # token and retry later instead of forcing a new device authorization.
+        return token unless status == :invalid_grant
+      end
+
+      unless interactive?
+        speak('Trakt authorization required but interactive device flow is disabled; a new device authorization must be performed manually.')
+        return nil
+      end
+
+      device_auth!
+    end
+
+    def refresh_access_token(token = @trakt&.token)
+      return nil, :no_refresh_token unless refresh_token_present?(token)
+      if @last_refresh_attempt && Time.now - @last_refresh_attempt < REFRESH_RETRY_INTERVAL
+        return nil, :throttled
+      end
+
+      @last_refresh_attempt = Time.now
+      data = {
+        client_id: @trakt.client_id,
+        client_secret: @trakt.client_secret,
+        refresh_token: token['refresh_token'],
+        redirect_uri: 'urn:ietf:wg:oauth:2.0:oob',
+        grant_type: 'refresh_token',
+      }
+      code, body = post_token('/oauth/token', data)
+      case code
+      when 200
+        if body.is_a?(Hash) && body['access_token']
+          @trakt.token = body
+          @last_refresh_attempt = nil
+          speak("Trakt access token refreshed, valid until #{token_valid_until(body)}")
+          return body, :ok
         end
+        speak('Trakt token refresh returned an unexpected payload; will retry later')
+        return nil, :transient
+      when 400, 401, 403
+        speak("Trakt refresh token rejected (HTTP #{code}); a new device authorization is required")
+        return nil, :invalid_grant
       else
-        puts "Existing token expired, needs to fetch a new one with refresh_token '#{@trakt.token['refresh_token']}'"
-        data[:refresh_token] = @trakt.token['refresh_token']
-        data[:redirect_uri] = "urn:ietf:wg:oauth:2.0:oob"
-        data[:grant_type] = "refresh_token"
-        success, token_array = request_token('/oauth/token', data)
-        if success < 0 || token_array.nil?
-          if @trakt.token && @trakt.token.is_a?(Hash)
-            @trakt.token['created_at'] = Time.now.to_i
-            @trakt.token['expires_in'] = 3600
+        speak("Trakt token refresh failed (HTTP #{code || 'network error'}); will retry later")
+        return nil, :transient
+      end
+    end
+
+    def device_auth!
+      code, r = post_token('/oauth/device/code', { client_id: @trakt.client_id })
+      unless code == 200 && r.is_a?(Hash) && r['device_code']
+        speak("Failed to start Trakt device authorization (HTTP #{code || 'network error'})")
+        return nil
+      end
+
+      user_code = r['user_code']
+      expires_in = r['expires_in'].to_i
+      interval = [r['interval'].to_i, 1].max
+      speak("Please visit #{r['verification_url']} and authorize your app. Your user code is #{user_code} . Your code expires in #{expires_in / 60.0} minutes.")
+      poll_data = {
+        client_id: @trakt.client_id,
+        client_secret: @trakt.client_secret,
+        code: r['device_code'],
+      }
+      end_time = Time.now + expires_in
+      wait = interval
+      while Time.now < end_time
+        sleep(wait)
+        status, body = post_token('/oauth/device/token', poll_data)
+        case status
+        when 200
+          if body.is_a?(Hash) && body['access_token']
+            @trakt.token = body
+            speak('Trakt device authorization successful')
+            return body
           end
-          puts("Failed to refresh access token; continuing with existing token", 0) rescue nil
-          return @trakt.token
+          wait = [wait * 2, DEVICE_POLL_MAX_INTERVAL].min
+        when 400
+          # Authorization pending: keep polling at the nominal interval.
+          wait = interval
+        when *DEVICE_DEFINITIVE_ERRORS
+          speak("Trakt device authorization failed definitively (HTTP #{status})")
+          return nil
+        else
+          # 429 rate limit, 5xx or network error: back off but keep polling
+          # until the device code expires.
+          wait = [wait * 2, DEVICE_POLL_MAX_INTERVAL].min
         end
       end
-      @trakt.token = token_array if token_array
-      token_array
+      speak('Trakt device authorization expired without approval')
+      nil
     end
 
     def request_token(url, data)
       data[:client_secret] = @trakt.client_secret unless data[:client_secret]
-      success, token_array = 1, nil
-      polling_request = Request.post(url, { :body => TraktUtils.recursive_typify_keys(data, 0) })
-      case polling_request.code
+      code, body = post_token(url, data)
+      case code
       when 200
-        token_array = JSON.load(polling_request.body)
+        return 1, body
       when 400
-        success = 0
+        return 0, nil
       else
-        puts "Error, received status code #{polling_request.code} for request body => '#{TraktUtils.recursive_typify_keys(data, 0)}' to url '#{url}'"
-        success = -1
+        speak("Error, received status code #{code || 'network error'} for request to url '#{url}'")
+        return -1, nil
       end
-      return success, token_array
     end
 
     def require_settings(required)
@@ -103,6 +143,53 @@ end
     def prepare_connection
       access_token = get_access_token['access_token'] rescue access_token = nil
       @headers.merge!({ 'Authorization' => "Bearer #{access_token}" }) if access_token
+    end
+
+    def post_token(url, data)
+      response = Request.post(url, { :body => TraktUtils.recursive_typify_keys(data, 0) })
+      body = JSON.load(response.body) rescue nil
+      [response.code, body]
+    rescue StandardError => e
+      speak("Trakt request to #{url} failed: #{e}")
+      [nil, nil]
+    end
+
+    def token_usable?(token)
+      return false unless token.is_a?(Hash) && token['created_at'] && token['expires_in']
+      valid_until = token_valid_until(token)
+      valid_until && Time.now < valid_until
+    rescue StandardError
+      false
+    end
+
+    def token_valid_until(token)
+      expires_in = token['expires_in'].to_i
+      created_at = token['created_at'].to_i
+      return nil if expires_in <= 0 || created_at <= 0
+      margin = [300, (expires_in * 0.1).to_i].min
+      margin = [margin, [expires_in - 60, 0].max].min
+      Time.at(created_at + expires_in) - margin
+    rescue StandardError
+      nil
+    end
+
+    def refresh_token_present?(token)
+      token.is_a?(Hash) && !token['refresh_token'].to_s.empty?
+    end
+
+    def interactive?
+      !(@trakt.respond_to?(:interactive) && @trakt.interactive == false)
+    end
+
+    def speak(msg)
+      speaker = @trakt.respond_to?(:speaker) ? @trakt.speaker : nil
+      if speaker && speaker.respond_to?(:speak_up)
+        speaker.speak_up(msg, 0)
+      else
+        puts msg
+      end
+    rescue StandardError
+      nil
     end
 
     def post(path, body = {})
